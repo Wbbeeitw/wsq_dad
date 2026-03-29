@@ -65,6 +65,12 @@ class ValueInferenceACPConfig:
     n_step: int = 50
     positive_ratio: float = 0.3
     force_intervention_positive: bool = True
+    threshold_mode: str = "task_global"
+    num_buckets: int = 1
+    num_buckets_by_task: dict[str, int] = field(default_factory=dict)
+    min_bucket_samples: int = 1
+    bucket_anneal_eta: float = 0.0
+    fallback_to_global_threshold: bool = True
 
     intervention_field: str = "complementary_info.is_intervention"
     value_field: str = "complementary_info.value"
@@ -78,6 +84,21 @@ class ValueInferenceACPConfig:
             raise ValueError("'acp.n_step' must be > 0.")
         if not 0.0 <= self.positive_ratio <= 1.0:
             raise ValueError("'acp.positive_ratio' must be within [0, 1].")
+        if self.threshold_mode not in {"task_global", "time_bucketed"}:
+            raise ValueError("'acp.threshold_mode' must be one of {'task_global', 'time_bucketed'}.")
+        if self.num_buckets <= 0:
+            raise ValueError("'acp.num_buckets' must be > 0.")
+        if self.min_bucket_samples <= 0:
+            raise ValueError("'acp.min_bucket_samples' must be > 0.")
+        if not 0.0 <= self.bucket_anneal_eta <= 1.0:
+            raise ValueError("'acp.bucket_anneal_eta' must be within [0, 1].")
+        for task_name, bucket_count in self.num_buckets_by_task.items():
+            if not task_name:
+                raise ValueError("'acp.num_buckets_by_task' keys must be non-empty task names.")
+            if bucket_count <= 0:
+                raise ValueError(
+                    f"'acp.num_buckets_by_task[{task_name}]' must be > 0, got {bucket_count}."
+                )
         if self.c_fail_coef < 0:
             raise ValueError("'acp.c_fail_coef' must be non-negative.")
         if not self.value_field:

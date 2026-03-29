@@ -276,25 +276,136 @@ def _compute_n_step_advantages(
     return advantages
 
 
+def _compute_quantile_threshold(advantages: np.ndarray, positive_ratio: float) -> float:
+    if not 0.0 <= positive_ratio <= 1.0:
+        raise ValueError("'positive_ratio' must be within [0, 1].")
+    if advantages.size == 0:
+        return float("inf")
+
+    quantile = 1.0 - positive_ratio
+    return float(np.quantile(advantages, quantile))
+
+
 def _compute_task_thresholds(
     task_indices: np.ndarray,
     advantages: np.ndarray,
     positive_ratio: float,
 ) -> dict[int, float]:
-    if not 0.0 <= positive_ratio <= 1.0:
-        raise ValueError("'positive_ratio' must be within [0, 1].")
-
     thresholds: dict[int, float] = {}
-    quantile = 1.0 - positive_ratio
 
     for task_idx in np.unique(task_indices):
         task_adv = advantages[task_indices == task_idx]
-        if task_adv.size == 0:
-            thresholds[int(task_idx)] = float("inf")
-        else:
-            thresholds[int(task_idx)] = float(np.quantile(task_adv, quantile))
+        thresholds[int(task_idx)] = _compute_quantile_threshold(task_adv, positive_ratio)
 
     return thresholds
+
+
+def _build_task_index_name_map(dataset: LeRobotDataset) -> dict[int, str]:
+    task_index_to_name: dict[int, str] = {}
+    for task_name in dataset.meta.tasks.index:
+        task_index = int(dataset.meta.tasks.loc[task_name].task_index)
+        task_index_to_name[task_index] = str(task_name)
+    return task_index_to_name
+
+
+def _resolve_task_bucket_overrides(
+    default_num_buckets: int,
+    num_buckets_by_task: dict[str, int],
+    task_index_to_name: dict[int, str],
+) -> dict[int, int]:
+    if default_num_buckets <= 0:
+        raise ValueError("'default_num_buckets' must be > 0.")
+
+    task_name_to_index = {task_name: task_idx for task_idx, task_name in task_index_to_name.items()}
+    bucket_overrides: dict[int, int] = {}
+    for task_name, bucket_count in num_buckets_by_task.items():
+        if task_name not in task_name_to_index:
+            raise KeyError(f"Bucket override references unknown task '{task_name}'.")
+        if bucket_count <= 0:
+            raise ValueError(f"Bucket count for task '{task_name}' must be > 0, got {bucket_count}.")
+        bucket_overrides[task_name_to_index[task_name]] = int(bucket_count)
+
+    return bucket_overrides
+
+
+def _compute_time_bucket_indices(
+    episode_indices: np.ndarray,
+    frame_indices: np.ndarray,
+    episode_info: dict[int, EpisodeTargetInfo],
+    default_num_buckets: int,
+    bucket_overrides: dict[int, int] | None = None,
+) -> np.ndarray:
+    if default_num_buckets <= 0:
+        raise ValueError("'default_num_buckets' must be > 0.")
+
+    bucket_overrides = bucket_overrides or {}
+    bucket_indices = np.zeros_like(frame_indices, dtype=np.int64)
+
+    for i in range(frame_indices.shape[0]):
+        ep_idx = int(episode_indices[i])
+        if ep_idx not in episode_info:
+            raise KeyError(f"Missing episode metadata for episode_index={ep_idx}.")
+
+        ep = episode_info[ep_idx]
+        if ep.length <= 0:
+            raise ValueError(f"Episode {ep_idx} has invalid length {ep.length}.")
+
+        bucket_count = int(bucket_overrides.get(ep.task_index, default_num_buckets))
+        frame_idx = int(frame_indices[i])
+        bucket_idx = min((frame_idx * bucket_count) // ep.length, bucket_count - 1)
+        bucket_indices[i] = int(bucket_idx)
+
+    return bucket_indices
+
+
+def _compute_task_bucket_thresholds(
+    task_indices: np.ndarray,
+    bucket_indices: np.ndarray,
+    advantages: np.ndarray,
+    positive_ratio: float,
+    global_thresholds: dict[int, float],
+    anneal_eta: float,
+    min_bucket_samples: int,
+    fallback_to_global_threshold: bool,
+) -> dict[int, dict[int, float]]:
+    if not 0.0 <= anneal_eta <= 1.0:
+        raise ValueError("'anneal_eta' must be within [0, 1].")
+    if min_bucket_samples <= 0:
+        raise ValueError("'min_bucket_samples' must be > 0.")
+    if task_indices.shape != bucket_indices.shape or task_indices.shape != advantages.shape:
+        raise ValueError("task_indices, bucket_indices, and advantages must have matching shapes.")
+
+    thresholds: dict[int, dict[int, float]] = {}
+    pairs = np.stack((task_indices, bucket_indices), axis=1)
+    unique_pairs = np.unique(pairs, axis=0)
+
+    for task_idx_raw, bucket_idx_raw in unique_pairs:
+        task_idx = int(task_idx_raw)
+        bucket_idx = int(bucket_idx_raw)
+        mask = (task_indices == task_idx) & (bucket_indices == bucket_idx)
+        bucket_adv = advantages[mask]
+
+        if bucket_adv.size == 0:
+            bucket_threshold = float("inf")
+        elif bucket_adv.size < min_bucket_samples and fallback_to_global_threshold:
+            bucket_threshold = global_thresholds[task_idx]
+        else:
+            bucket_threshold = _compute_quantile_threshold(bucket_adv, positive_ratio)
+
+        global_threshold = global_thresholds[task_idx]
+        mixed_threshold = (1.0 - anneal_eta) * bucket_threshold + anneal_eta * global_threshold
+        thresholds.setdefault(task_idx, {})[bucket_idx] = float(mixed_threshold)
+
+    return thresholds
+
+
+def _serialize_bucket_thresholds(thresholds: dict[int, dict[int, float]]) -> dict[str, dict[str, float]]:
+    serialized: dict[str, dict[str, float]] = {}
+    for task_idx, bucket_thresholds in thresholds.items():
+        serialized[str(task_idx)] = {
+            str(bucket_idx): float(threshold) for bucket_idx, threshold in sorted(bucket_thresholds.items())
+        }
+    return serialized
 
 
 def _binarize_advantages(
@@ -309,6 +420,30 @@ def _binarize_advantages(
     for i in range(advantages.shape[0]):
         task_idx = int(task_indices[i])
         threshold = thresholds[task_idx]
+        indicators[i] = 1 if float(advantages[i]) >= threshold else 0
+
+    if force_intervention_positive:
+        intervention_mask = interventions.astype(np.float32) > 0.5
+        indicators[intervention_mask] = 1
+
+    return indicators
+
+
+def _binarize_advantages_by_bucket(
+    task_indices: np.ndarray,
+    bucket_indices: np.ndarray,
+    advantages: np.ndarray,
+    global_thresholds: dict[int, float],
+    bucket_thresholds: dict[int, dict[int, float]],
+    interventions: np.ndarray,
+    force_intervention_positive: bool,
+) -> np.ndarray:
+    indicators = np.zeros_like(advantages, dtype=np.int64)
+
+    for i in range(advantages.shape[0]):
+        task_idx = int(task_indices[i])
+        bucket_idx = int(bucket_indices[i])
+        threshold = bucket_thresholds.get(task_idx, {}).get(bucket_idx, global_thresholds[task_idx])
         indicators[i] = 1 if float(advantages[i]) >= threshold else 0
 
     if force_intervention_positive:
@@ -611,7 +746,7 @@ def run_value_inference_pipeline(
         }
 
         indicator_positive_ratio: float | None = None
-        thresholds: dict[int, float] | None = None
+        thresholds: dict[str, Any] | None = None
 
         if cfg.acp.enable:
             episode_info, task_max_lengths = _build_episode_info(
@@ -637,18 +772,79 @@ def run_value_inference_pipeline(
                 frame_indices=frame_indices,
                 n_step=cfg.acp.n_step,
             )
-            thresholds = _compute_task_thresholds(
-                task_indices=task_indices,
-                advantages=advantages,
-                positive_ratio=cfg.acp.positive_ratio,
-            )
-            indicators = _binarize_advantages(
-                task_indices=task_indices,
-                advantages=advantages,
-                thresholds=thresholds,
-                interventions=interventions,
-                force_intervention_positive=cfg.acp.force_intervention_positive,
-            )
+
+            if cfg.acp.threshold_mode == "time_bucketed":
+                task_index_to_name = _build_task_index_name_map(dataset)
+                bucket_overrides = _resolve_task_bucket_overrides(
+                    default_num_buckets=cfg.acp.num_buckets,
+                    num_buckets_by_task=cfg.acp.num_buckets_by_task,
+                    task_index_to_name=task_index_to_name,
+                )
+                bucket_indices = _compute_time_bucket_indices(
+                    episode_indices=episode_indices,
+                    frame_indices=frame_indices,
+                    episode_info=episode_info,
+                    default_num_buckets=cfg.acp.num_buckets,
+                    bucket_overrides=bucket_overrides,
+                )
+                global_thresholds = _compute_task_thresholds(
+                    task_indices=task_indices,
+                    advantages=advantages,
+                    positive_ratio=cfg.acp.positive_ratio,
+                )
+                bucket_thresholds = _compute_task_bucket_thresholds(
+                    task_indices=task_indices,
+                    bucket_indices=bucket_indices,
+                    advantages=advantages,
+                    positive_ratio=cfg.acp.positive_ratio,
+                    global_thresholds=global_thresholds,
+                    anneal_eta=cfg.acp.bucket_anneal_eta,
+                    min_bucket_samples=cfg.acp.min_bucket_samples,
+                    fallback_to_global_threshold=cfg.acp.fallback_to_global_threshold,
+                )
+                indicators = _binarize_advantages_by_bucket(
+                    task_indices=task_indices,
+                    bucket_indices=bucket_indices,
+                    advantages=advantages,
+                    global_thresholds=global_thresholds,
+                    bucket_thresholds=bucket_thresholds,
+                    interventions=interventions,
+                    force_intervention_positive=cfg.acp.force_intervention_positive,
+                )
+                thresholds = {
+                    "mode": cfg.acp.threshold_mode,
+                    "global_thresholds": {str(k): float(v) for k, v in sorted(global_thresholds.items())},
+                    "bucket_thresholds": _serialize_bucket_thresholds(bucket_thresholds),
+                    "default_num_buckets": int(cfg.acp.num_buckets),
+                    "bucket_overrides": {str(k): int(v) for k, v in sorted(bucket_overrides.items())},
+                    "bucket_anneal_eta": float(cfg.acp.bucket_anneal_eta),
+                    "min_bucket_samples": int(cfg.acp.min_bucket_samples),
+                }
+                logging.info(
+                    "ACP thresholding | mode=%s default_num_buckets=%d overrides=%d anneal_eta=%.4f min_bucket_samples=%d",
+                    cfg.acp.threshold_mode,
+                    cfg.acp.num_buckets,
+                    len(bucket_overrides),
+                    cfg.acp.bucket_anneal_eta,
+                    cfg.acp.min_bucket_samples,
+                )
+            else:
+                global_thresholds = _compute_task_thresholds(
+                    task_indices=task_indices,
+                    advantages=advantages,
+                    positive_ratio=cfg.acp.positive_ratio,
+                )
+                indicators = _binarize_advantages(
+                    task_indices=task_indices,
+                    advantages=advantages,
+                    thresholds=global_thresholds,
+                    interventions=interventions,
+                    force_intervention_positive=cfg.acp.force_intervention_positive,
+                )
+                thresholds = {
+                    "mode": cfg.acp.threshold_mode,
+                    "global_thresholds": {str(k): float(v) for k, v in sorted(global_thresholds.items())},
+                }
 
             indicator_positive_ratio = float(np.mean(indicators.astype(np.float32)))
             logging.info(
