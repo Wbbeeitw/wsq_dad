@@ -77,6 +77,16 @@ class PI05Config(PreTrainedConfig):
     compile_mode: str = "max-autotune"  # Torch compile mode
     device: str | None = None  # Device to use for the model (None = auto-detect)
 
+    # Delta action mode: model predicts position deltas instead of absolute positions
+    # When True, inference will convert predicted deltas back to absolute positions:
+    #   target = current_state + predicted_delta
+    # Requires training on a delta-converted dataset (see convert_to_delta_actions.py)
+    use_delta_actions: bool = False
+
+    # Number of interpolation steps at the beginning of a new chunk to smooth the transition.
+    # Only used when use_delta_actions=True. Set to 0 to disable blending.
+    delta_blend_steps: int = 5
+
     # Finetuning settings
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections

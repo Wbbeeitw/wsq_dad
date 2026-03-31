@@ -182,6 +182,19 @@ def record_loop(
         # During reset/teleop-only loops keep leader backdrivable for manual dragging.
         set_teleop_manual_control(True)
 
+    # Delta action mode state
+    use_delta_actions = (
+        policy is not None
+        and hasattr(policy, "config")
+        and getattr(policy.config, "use_delta_actions", False)
+    )
+    delta_blend_steps = (
+        getattr(policy.config, "delta_blend_steps", 5) if use_delta_actions else 0
+    )
+    _delta_last_action: dict[str, float] | None = None  # last absolute target sent
+    _delta_blend_counter: int = 0  # counts blending steps at each new chunk
+    _delta_prev_queue_len: int = 0  # tracks action queue length to detect new chunk
+
     # Reset policy and processor if they are provided
     if policy is not None and preprocessor is not None and postprocessor is not None:
         policy.reset()
@@ -288,6 +301,9 @@ def record_loop(
             and postprocessor is not None
             and not (intervention_enabled and intervention_state == INTERVENTION_STATE_ACTIVE)
         ):
+            # Track queue length before inference to detect new chunk prediction
+            _delta_queue_len_before = len(policy._action_queue) if use_delta_actions else 0
+
             policy_action = _predict_policy_action_with_acp_inference(
                 observation_frame=observation_frame,
                 policy=policy,
@@ -301,7 +317,49 @@ def record_loop(
                 cond_runtime_state=cond_policy_runtime_state,
                 uncond_runtime_state=uncond_policy_runtime_state,
             )
+
+            # Delta-to-absolute conversion: target = current_state + predicted_delta
+            if use_delta_actions:
+                import torch as _torch
+
+                # Detect new chunk (queue was empty before inference, now refilled)
+                _delta_new_chunk = _delta_queue_len_before == 0
+                if _delta_new_chunk:
+                    _delta_blend_counter = 0
+
+                # Get current joint state from raw observation
+                current_state_values = []
+                for name in dataset.features[ACTION]["names"]:
+                    current_state_values.append(obs_processed.get(name, 0.0))
+                current_state = _torch.tensor(current_state_values, dtype=policy_action.dtype)
+
+                # policy_action is the predicted delta (unnormalized by postprocessor)
+                delta = policy_action.squeeze(0) if policy_action.dim() > 1 else policy_action
+                absolute_action = current_state + delta
+
+                # Blend at chunk boundary: linearly interpolate from last target to new target
+                # over delta_blend_steps frames to avoid discontinuity
+                if (
+                    delta_blend_steps > 0
+                    and _delta_last_action is not None
+                    and _delta_blend_counter < delta_blend_steps
+                ):
+                    last_tensor = _torch.tensor(
+                        [_delta_last_action.get(name, 0.0) for name in dataset.features[ACTION]["names"]],
+                        dtype=absolute_action.dtype,
+                    )
+                    alpha = (_delta_blend_counter + 1) / delta_blend_steps  # 1/N → 1.0
+                    absolute_action = (1.0 - alpha) * last_tensor + alpha * absolute_action
+
+                _delta_blend_counter += 1
+                policy_action = absolute_action.unsqueeze(0) if policy_action.dim() > 1 else absolute_action
+
             act_processed_policy = make_robot_action(policy_action, dataset.features)
+
+            # Track last sent action for blending
+            if use_delta_actions:
+                _delta_last_action = act_processed_policy.copy()
+                _delta_prev_queue_len = len(policy._action_queue)
 
         if isinstance(teleop, Teleoperator):
             act = run_with_connection_retry("teleop.get_action", teleop.get_action)
